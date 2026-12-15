@@ -1,0 +1,11 @@
+/target/
+/backups/
+/dist/
+HANDOFF.md
+HANDOFF.from-friend-cleaner.md
+*.exe
+*.tmp
+settings.json
+session_*.dat
+*.dat
+/presets/
