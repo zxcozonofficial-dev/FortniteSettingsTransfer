@@ -6,9 +6,7 @@
 //!
 //! A child module of `ui`, so it works directly on `TransferApp`'s fields.
 
-use eframe::egui::{
-    self, Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-};
+use eframe::egui::{self, Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use fst::epic_api::CloudFile;
 use fst::sav;
 use fst::settings_view::{self, SettingsView, Tab};
@@ -16,7 +14,7 @@ use fst::storage::{Slot, sha256_hex};
 
 use super::presets_page::{Fetch, Page, pill, short_date};
 use super::{Action, TransferApp, fmt_size, short_id};
-use crate::theme::{self, BG_OBSIDIAN};
+use crate::theme;
 
 /// The shown account's settings as last downloaded.
 pub(super) struct Loaded {
@@ -262,7 +260,8 @@ impl TransferApp {
                 return;
             }
 
-            ui.add_space((ui.available_height() * 0.13).max(8.0));
+            // The block below is about 230 points tall; sit it a little above the middle.
+            ui.add_space(((ui.available_height() - 230.0) * 0.42).max(8.0));
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
                 theme::paint_app_mark_at(ui.painter(), r, true);
@@ -285,6 +284,10 @@ impl TransferApp {
                 if theme::inverted_button(ui, "Sign in with Epic", !self.job_running()).clicked() {
                     actions.push(Action::Login(slot));
                 }
+                ui.add_space(6.0);
+                if theme::ghost_button(ui, "New here? How to use").clicked() {
+                    actions.push(Action::OpenHelp);
+                }
                 if let Some(err) = &a.error {
                     ui.add_space(10.0);
                     ui.add_sized(
@@ -296,58 +299,6 @@ impl TransferApp {
                     );
                 }
             });
-
-            // Three things it does, along the bottom.
-            let tiles = [
-                (
-                    "Every setting, by tab",
-                    "Keybinds, sensitivity, build & edit, HUD and audio, in plain words.",
-                ),
-                (
-                    "Copies on this PC",
-                    "Saved whenever your settings change. Restore any of them later.",
-                ),
-                (
-                    "Presets & other accounts",
-                    "Name a setup to switch to, or copy yours to another account.",
-                ),
-            ];
-            // Painted on the card's bottom edge, outside the layout flow, so they never push the
-            // card past its frame.
-            let h = 86.0;
-            let max = ui.max_rect();
-            let gap = 10.0;
-            let w = (max.width() - gap * 2.0) / 3.0;
-            let p = ui.painter();
-            for (i, (title, body)) in tiles.iter().enumerate() {
-                let r = Rect::from_min_size(
-                    Pos2::new(max.left() + i as f32 * (w + gap), max.bottom() - h),
-                    Vec2::new(w, h),
-                );
-                p.rect(
-                    r,
-                    CornerRadius::same(10),
-                    BG_OBSIDIAN,
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                    StrokeKind::Inside,
-                );
-                let inner = r.shrink2(Vec2::new(14.0, 12.0));
-                let t = p.layout(
-                    title.to_string(),
-                    egui::FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
-                    theme::TEXT_PRIMARY,
-                    inner.width(),
-                );
-                let th = t.size().y;
-                p.galley(inner.min, t, theme::TEXT_PRIMARY);
-                let b = p.layout(
-                    body.to_string(),
-                    egui::FontId::proportional(11.5),
-                    theme::TEXT_MUTED,
-                    inner.width(),
-                );
-                p.galley(inner.min + Vec2::new(0.0, th + 5.0), b, theme::TEXT_MUTED);
-            }
         });
     }
 

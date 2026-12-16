@@ -85,6 +85,8 @@ pub struct Settings {
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
     pub maximized: bool,
+    /// The "How to use" guide was shown once (it opens by itself on the first start).
+    pub seen_help: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +97,7 @@ impl Default for Settings {
             window_pos: None,
             window_size: None,
             maximized: false,
+            seen_help: false,
         }
     }
 }

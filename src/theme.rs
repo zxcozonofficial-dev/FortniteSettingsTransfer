@@ -36,7 +36,7 @@ pub const TITLEBAR_H: f32 = 46.0;
 
 const SEMIBOLD: &str = "semibold";
 
-fn semibold_family() -> FontFamily {
+pub fn semibold_family() -> FontFamily {
     FontFamily::Name(SEMIBOLD.into())
 }
 

@@ -110,6 +110,9 @@ second account and copies the whole file over.
 Run `FortniteSettingsTransfer.exe`. Windows SmartScreen may warn because the file is not
 code-signed: **More info → Run anyway**. Then press **Sign in with Epic** and log in.
 
+On the first start the app opens **How to use**, a step-by-step guide for each of the cases
+below. It's always one click away in the title bar.
+
 **Undo a reset or a bad change**
 
 1. Close Fortnite everywhere you're signed in (console, phone, other PCs). On this PC the app

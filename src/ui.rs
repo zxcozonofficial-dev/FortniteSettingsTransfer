@@ -17,10 +17,13 @@ use crate::anim;
 use crate::theme::{self, BG_ELEVATED, BG_OBSIDIAN, BG_SURFACE};
 use crate::window_fx;
 
+#[path = "help_page.rs"]
+mod help_page;
 #[path = "home_page.rs"]
 mod home_page;
 #[path = "presets_page.rs"]
 mod presets_page;
+use help_page::HelpDialog;
 use home_page::HomeState;
 use presets_page::{DeleteDialog, Fetch, NamePurpose, Page, PresetState};
 
@@ -147,6 +150,7 @@ enum Action {
     AskTransfer,
     Swap,
     OpenBackups,
+    OpenHelp,
     OpenRestore,
     ToggleLog,
     CopyLog,
@@ -180,6 +184,7 @@ pub struct TransferApp {
     job: Option<Job>,
     confirm: Option<Confirm>,
     restore: Option<RestoreDialog>,
+    help: Option<HelpDialog>,
 
     show_log: bool,
     logs: Vec<String>,
@@ -326,6 +331,7 @@ impl TransferApp {
             job: None,
             confirm: None,
             restore: None,
+            help: None,
             show_log: settings.show_log,
             logs: Vec::new(),
             toast_msg: None,
@@ -355,6 +361,11 @@ impl TransferApp {
         if let Ok(mode) = std::env::var("FST_PREVIEW") {
             app.setup_preview(&mode);
             return app;
+        }
+
+        // First start: show how the app is used before anything else.
+        if !app.settings.seen_help {
+            app.open_help();
         }
 
         for slot in Slot::BOTH {
@@ -2837,6 +2848,7 @@ impl TransferApp {
                 }
             }
             Action::OpenRestore => self.open_restore_dialog(None),
+            Action::OpenHelp => self.open_help(),
             Action::HomeRestore => {
                 let slot = self.home_slot();
                 self.open_restore_dialog(slot);
@@ -2917,6 +2929,13 @@ impl TransferApp {
             self.page = Page::Transfer;
         }
         if mode == "signin" {
+            return;
+        }
+        if let Some(n) = mode.strip_prefix("help") {
+            self.open_help();
+            if let Some(h) = self.help.as_mut() {
+                h.topic = n.parse().unwrap_or(0);
+            }
             return;
         }
         if mode == "homecode" {
@@ -3317,6 +3336,12 @@ impl eframe::App for TransferApp {
                         {
                             actions.push(Action::OpenRestore);
                         }
+                        if theme::ghost_button(ui, "How to use")
+                            .on_hover_text("Step-by-step instructions")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenHelp);
+                        }
                         if theme::ghost_button(ui, "Backups")
                             .on_hover_text("Open the backups folder")
                             .clicked()
@@ -3406,6 +3431,7 @@ impl eframe::App for TransferApp {
         self.render_name_dialog(ctx);
         self.render_delete_dialog(ctx);
         self.render_confirm(ctx);
+        self.render_help(ctx);
         self.render_toast(ctx);
         theme::handle_frameless_resize_and_border(ctx, self.native_frame);
         self.render_intro_outro(ctx, now);

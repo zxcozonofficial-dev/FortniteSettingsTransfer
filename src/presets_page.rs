@@ -1073,7 +1073,7 @@ impl TransferApp {
             }
             if signed.is_empty() {
                 ui.label(
-                    RichText::new("Sign in on the Transfer page to apply presets")
+                    RichText::new("Sign in on My settings to apply presets")
                         .color(theme::TEXT_MUTED)
                         .size(12.5),
                 );
@@ -1086,7 +1086,7 @@ impl TransferApp {
             return b.clone();
         }
         match (self.presets.selected(), self.signed_in().is_empty()) {
-            (None, true) => "Sign in on the Transfer page, then save your first preset.".into(),
+            (None, true) => "Sign in on My settings, then save your first preset.".into(),
             (None, false) => "Save your current settings as your first preset.".into(),
             (Some(p), true) => format!("\"{}\" is ready. Sign in to apply it.", p.meta.name),
             (Some(p), false) if !self.game_running.is_empty() => format!(
