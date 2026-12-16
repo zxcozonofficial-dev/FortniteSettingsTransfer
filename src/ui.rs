@@ -17,8 +17,11 @@ use crate::anim;
 use crate::theme::{self, BG_ELEVATED, BG_OBSIDIAN, BG_SURFACE};
 use crate::window_fx;
 
+#[path = "home_page.rs"]
+mod home_page;
 #[path = "presets_page.rs"]
 mod presets_page;
+use home_page::HomeState;
 use presets_page::{DeleteDialog, Fetch, NamePurpose, Page, PresetState};
 
 const TOAST_SECS: f32 = 3.2;
@@ -127,6 +130,11 @@ struct RestoreDialog {
     closing: Option<bool>,
     backups: Vec<BackupEntry>,
     chosen: Option<usize>,
+    /// Opened from My settings: only this account's copies, worded for one account.
+    account: Option<(String, String)>,
+    /// (account id, SHA-256) of the settings an account has right now, when known: a copy
+    /// equal to them would change nothing.
+    current: Option<(String, String)>,
 }
 
 enum Action {
@@ -154,6 +162,11 @@ enum Action {
     ToggleOnlyDiffs,
     AskApplyPreset(Slot),
     OpenPresetsFolder,
+    HomeAccount(String),
+    HomeTab(fst::settings_view::Tab),
+    HomeSearch(String),
+    HomeRefresh,
+    HomeRestore,
 }
 
 pub struct TransferApp {
@@ -194,6 +207,7 @@ pub struct TransferApp {
 
     page: Page,
     presets: PresetState,
+    home: HomeState,
 }
 
 fn idx(slot: Slot) -> usize {
@@ -327,8 +341,9 @@ impl TransferApp {
             settings_dirty_at: None,
             game_running: Vec::new(),
             game_checked: None,
-            page: Page::Transfer,
+            page: Page::Home,
             presets,
+            home: HomeState::new(),
         };
         app.ensure_preset_view();
         app.push_log(format!(
@@ -850,19 +865,42 @@ impl TransferApp {
         }
     }
 
-    fn open_restore_dialog(&mut self) {
+    /// `account`: open from My settings with only that signed-in account's copies.
+    fn open_restore_dialog(&mut self, account: Option<Slot>) {
         if self.job_running() {
             return;
         }
-        let backups = if self.preview_mode {
+        let mut backups = if self.preview_mode {
             self.restore.take().map(|r| r.backups).unwrap_or_default()
         } else {
             self.storage.list_backups()
         };
+        let account = account
+            .and_then(|s| self.acc(s).session.as_ref())
+            .map(|s| (s.account_id.clone(), s.display_name.clone()));
+        let current = self.home.current.as_ref().and_then(|c| {
+            c.result
+                .as_ref()
+                .ok()
+                .map(|l| (c.account_id.clone(), l.sha256.clone()))
+        });
+        let mut chosen = None;
+        if let Some((id, _)) = &account {
+            backups.retain(|b| &b.meta.account_id == id);
+            // Preselect the newest copy that differs from now: after an accidental reset the
+            // newest copy is often the reset itself.
+            chosen = backups.iter().position(|b| {
+                current
+                    .as_ref()
+                    .is_none_or(|(cid, sha)| cid != id || *sha != b.meta.sha256)
+            });
+        }
         self.restore = Some(RestoreDialog {
             closing: None,
             backups,
-            chosen: None,
+            chosen,
+            account,
+            current,
         });
     }
 
@@ -1005,13 +1043,20 @@ impl TransferApp {
                     session,
                 } => {
                     let a = self.acc_mut(slot);
+                    let home = matches!(purpose, Fetch::Home);
                     if a.session
                         .as_ref()
                         .is_some_and(|s| s.account_id == session.account_id)
                     {
                         a.session = Some(session);
                         self.persist_refresh(slot);
-                        self.on_preset_fetched(slot, purpose, result);
+                        if home {
+                            self.on_home_fetched(slot, result);
+                        } else {
+                            self.on_preset_fetched(slot, purpose, result);
+                        }
+                    } else if home {
+                        self.home.loading = None;
                     } else {
                         self.presets.busy = None;
                     }
@@ -1083,6 +1128,7 @@ impl TransferApp {
                     for slot in Slot::BOTH {
                         self.load_files(slot, ctx);
                     }
+                    self.reload_home();
                     if let Some(c) = self.presets.compare.as_ref().map(|c| c.slot) {
                         self.start_compare(Some(c), ctx);
                     }
@@ -1247,10 +1293,14 @@ impl TransferApp {
             ui.label(theme::sb("Confirm this code on Epic's page", 15.0).color(theme::TEXT_WHITE));
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "Log in with the account you want as {}.",
-                    slot.title().to_lowercase()
-                ))
+                RichText::new(if self.page == Page::Transfer {
+                    format!(
+                        "Log in with the account you want as {}.",
+                        slot.title().to_lowercase()
+                    )
+                } else {
+                    "Log in with the Epic account you play Fortnite on.".to_string()
+                })
                 .color(theme::TEXT_MUTED)
                 .size(12.0),
             );
@@ -1783,6 +1833,9 @@ impl TransferApp {
         if self.page == Page::Presets {
             return (self.presets_status(), false);
         }
+        if self.page == Page::Home {
+            return (self.home_status(), false);
+        }
         match self.transfer_blocker() {
             Some(b) => (b, false),
             None if !self.game_running.is_empty() => (
@@ -1813,6 +1866,10 @@ impl TransferApp {
                 self.render_stepper(ui);
                 if self.page == Page::Presets {
                     self.presets_dock_row(ui, actions);
+                    return;
+                }
+                if self.page == Page::Home {
+                    self.home_dock_row(ui, actions);
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2279,15 +2336,40 @@ impl TransferApp {
             .iter()
             .map(|b| self.slot_of(&b.meta.account_id))
             .collect();
+        let same_now: Vec<bool> = dlg
+            .backups
+            .iter()
+            .map(|b| {
+                dlg.current
+                    .as_ref()
+                    .is_some_and(|(id, sha)| *id == b.meta.account_id && *sha == b.meta.sha256)
+            })
+            .collect();
+        let one = dlg.account.clone();
 
         let backdrop = Self::modal(ctx, "restore", t, closing, 560.0, |ui| {
-            ui.label(theme::sb("Restore a backup", 17.0).color(theme::TEXT_WHITE));
+            ui.label(
+                theme::sb(
+                    if one.is_some() {
+                        "Restore a copy"
+                    } else {
+                        "Restore a backup"
+                    },
+                    17.0,
+                )
+                .color(theme::TEXT_WHITE),
+            );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(
-                    "Every overwrite saves the previous file first. Pick one to put it back on its own account. \
-                     You can only restore to an account that is signed in here.",
-                )
+                RichText::new(match &one {
+                    Some((_, name)) => format!(
+                        "Copies of {name}'s settings kept on this PC, newest first. \
+                         Pick the one from before the reset or change you want to undo."
+                    ),
+                    None => "Copies kept on this PC, newest first: taken when settings change and before \
+                             every overwrite. You can only restore to an account that is signed in here."
+                        .to_string(),
+                })
                 .color(theme::TEXT_SECONDARY)
                 .size(12.5),
             );
@@ -2311,7 +2393,7 @@ impl TransferApp {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "No backups yet. One is made before every overwrite.",
+                                            "No copies yet. One is kept when you sign in, and before every overwrite.",
                                         )
                                         .color(theme::TEXT_MUTED)
                                         .size(12.5),
@@ -2321,7 +2403,7 @@ impl TransferApp {
                             }
                             for (i, b) in dlg.backups.iter().enumerate() {
                                 let owner = owners[i];
-                                let enabled = owner.is_some() && !closing;
+                                let enabled = owner.is_some() && !same_now[i] && !closing;
                                 let selected = dlg.chosen == Some(i);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 44.0),
@@ -2389,30 +2471,52 @@ impl TransferApp {
                                     );
                                 }
                                 let x = rect.left() + 38.0;
+                                let date = presets_page::short_date(&b.meta.created_at);
                                 p.text(
                                     Pos2::new(x, rect.top() + 8.0),
                                     egui::Align2::LEFT_TOP,
-                                    format!("{}  ·  {}", b.meta.display_name, b.meta.filename),
+                                    if one.is_some() {
+                                        date.clone()
+                                    } else {
+                                        format!("{}  ·  {}", b.meta.display_name, b.meta.filename)
+                                    },
                                     egui::FontId::new(
                                         13.0,
                                         egui::FontFamily::Name("semibold".into()),
                                     ),
                                     theme::TEXT_WHITE.gamma_multiply(a),
                                 );
-                                let who = match owner {
-                                    Some(s) => format!("signed in as {}", s.title().to_lowercase()),
-                                    None => "not signed in here".to_string(),
+                                let who = if same_now[i] {
+                                    "same as the settings now"
+                                } else if owner.is_some() {
+                                    "signed in here"
+                                } else {
+                                    "not signed in here"
                                 };
                                 p.text(
                                     Pos2::new(x, rect.bottom() - 8.0),
                                     egui::Align2::LEFT_BOTTOM,
-                                    format!(
-                                        "{}  ·  {}  ·  {}  ·  {}",
-                                        b.meta.created_at.replace('T', " "),
-                                        b.meta.reason.label(),
-                                        fmt_size(b.meta.size),
-                                        who
-                                    ),
+                                    if one.is_some() {
+                                        format!(
+                                            "{}  ·  {}  ·  {}{}",
+                                            b.meta.reason.label(),
+                                            b.meta.filename,
+                                            fmt_size(b.meta.size),
+                                            if same_now[i] {
+                                                "  ·  same as your settings now"
+                                            } else {
+                                                ""
+                                            }
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}  ·  {}  ·  {}  ·  {}",
+                                            date,
+                                            b.meta.reason.label(),
+                                            fmt_size(b.meta.size),
+                                            who
+                                        )
+                                    },
                                     egui::FontId::proportional(11.5),
                                     theme::TEXT_MUTED.gamma_multiply(a),
                                 );
@@ -2732,7 +2836,25 @@ impl TransferApp {
                     self.push_log(format!("[WARN] Could not open backups folder: {e}"));
                 }
             }
-            Action::OpenRestore => self.open_restore_dialog(),
+            Action::OpenRestore => self.open_restore_dialog(None),
+            Action::HomeRestore => {
+                let slot = self.home_slot();
+                self.open_restore_dialog(slot);
+            }
+            Action::HomeAccount(id) => {
+                self.home.account = Some(id);
+                self.home.search.clear();
+            }
+            Action::HomeTab(t) => {
+                self.home.tab = t;
+                self.home.search.clear();
+            }
+            Action::HomeSearch(q) => self.home.search = q,
+            Action::HomeRefresh => {
+                if !self.job_running() {
+                    self.reload_home();
+                }
+            }
             Action::ToggleLog => self.show_log = !self.show_log,
             Action::SetPage(p) => {
                 self.page = p;
@@ -2788,7 +2910,27 @@ impl TransferApp {
         // Screenshot-friendly: fake accounts and files, no paths, no network.
         self.preview_mode = true;
         self.logs.clear();
+        if matches!(
+            mode,
+            "both" | "code" | "confirm" | "confirmgame" | "running" | "done" | "restore"
+        ) {
+            self.page = Page::Transfer;
+        }
         if mode == "signin" {
+            return;
+        }
+        if mode == "homecode" {
+            let a = &mut self.accounts[0];
+            a.signing_in = true;
+            a.prompt = Some(DeviceAuthPrompt {
+                user_code: "K7QF2ZPD".into(),
+                device_code: String::new(),
+                verification_uri: String::new(),
+                verification_uri_complete: String::new(),
+                expires_in: 600,
+                interval: 10,
+            });
+            a.login_status = "Waiting for you to confirm in the browser · 584s left".into();
             return;
         }
         let sess = |name: &str, id: &str| AuthSession {
@@ -2816,6 +2958,10 @@ impl TransferApp {
                 "2025-07-02T13:10:55.000Z",
             ),
         ]);
+        if mode.starts_with("home") && mode != "hometwo" {
+            self.setup_preview_home(mode);
+            return;
+        }
         if mode == "code" {
             self.accounts[1].signing_in = true;
             self.accounts[1].prompt = Some(DeviceAuthPrompt {
@@ -2918,9 +3064,83 @@ impl TransferApp {
                         ),
                     ],
                     chosen: Some(0),
+                    account: None,
+                    current: None,
                 });
             }
             m if m.starts_with("presets") => self.setup_preview_presets(m),
+            "hometwo" => self.setup_preview_home(mode),
+            _ => {}
+        }
+    }
+
+    /// My settings with the locally downloaded sample file (debug only).
+    #[cfg(debug_assertions)]
+    fn setup_preview_home(&mut self, mode: &str) {
+        use fst::settings_view::Tab;
+        use fst::storage::BackupReason as R;
+        self.page = Page::Home;
+        let sample = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/backups/probe"))
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|x| x == "Sav"))
+            })
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
+        let id = "3f2a9c1e7b0d4e6f8a1b2c3d4e5f6a7b".to_string();
+        let sha = fst::storage::sha256_hex(&sample);
+        self.home.current = Some(home_page::Current {
+            account_id: id.clone(),
+            result: if mode == "homenone" {
+                Err("MainPlayer has no ClientSettings.Sav in the cloud yet.".into())
+            } else {
+                Ok(home_page::Loaded {
+                    file: CloudFile {
+                        unique_filename: "ClientSettings.Sav".into(),
+                        filename: "ClientSettings.Sav".into(),
+                        hash: String::new(),
+                        hash256: String::new(),
+                        length: sample.len() as u64,
+                        uploaded: "2026-12-15T21:44:09.000Z".into(),
+                    },
+                    sha256: sha.clone(),
+                    view: fst::sav::parse(&sample).map(|d| fst::settings_view::build(&d)),
+                    saved_at: Some("2026-12-16T13:03:21".into()),
+                })
+            },
+        });
+        match mode {
+            "homekeys" => self.home.tab = Tab::Keybinds,
+            "homerestore" => {
+                let b = |at: &str, reason, sha: &str| BackupEntry {
+                    meta: fst::storage::BackupMeta {
+                        created_at: at.into(),
+                        reason,
+                        account_id: id.clone(),
+                        display_name: "MainPlayer".into(),
+                        filename: "ClientSettings.Sav".into(),
+                        unique_filename: "ClientSettings.Sav".into(),
+                        size: 24_043,
+                        sha256: sha.into(),
+                    },
+                    data_path: Default::default(),
+                };
+                self.restore = Some(RestoreDialog {
+                    closing: None,
+                    backups: vec![
+                        b("2026-12-16T13:03:21", R::Auto, &sha),
+                        b("2026-12-14T19:40:02", R::Auto, "a"),
+                        b("2026-12-11T22:15:47", R::BeforePreset, "b"),
+                        b("2026-12-09T17:58:30", R::Auto, "c"),
+                    ],
+                    chosen: None,
+                    account: None,
+                    current: None,
+                });
+                self.open_restore_dialog(Some(Slot::Source));
+            }
             _ => {}
         }
     }
@@ -3025,6 +3245,7 @@ impl eframe::App for TransferApp {
             }
         }
         self.drain_events(ctx);
+        self.ensure_home(ctx);
         if let Some((_, exp)) = &self.toast_msg
             && Instant::now() >= *exp
         {
@@ -3052,22 +3273,22 @@ impl eframe::App for TransferApp {
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
             .show(ctx, |ui| {
-                let names: Vec<String> = self
-                    .accounts
-                    .iter()
-                    .filter_map(|a| a.session.as_ref().map(|s| s.display_name.as_str()))
-                    .map(|n| {
-                        // Two long names would run into the page switch.
-                        if n.chars().count() > 14 {
-                            format!("{}…", n.chars().take(13).collect::<String>())
+                // Greet the player whose settings My settings shows (a second account signed in
+                // for Transfer is not "you").
+                let name = self
+                    .home_slot()
+                    .and_then(|s| self.acc(s).session.as_ref())
+                    .map(|s| {
+                        let n = s.display_name.as_str();
+                        if n.chars().count() > 20 {
+                            format!("{}…", n.chars().take(19).collect::<String>())
                         } else {
                             n.to_string()
                         }
-                    })
-                    .collect();
-                let connected = !names.is_empty();
-                let status = if connected {
-                    names.join(" & ")
+                    });
+                let connected = name.is_some();
+                let status = if let Some(n) = name {
+                    n
                 } else if self.accounts.iter().any(|a| a.signing_in) {
                     "Signing in…".to_string()
                 } else {
@@ -3078,6 +3299,7 @@ impl eframe::App for TransferApp {
                     || (self.closing_since.is_none()
                         && (now - self.start_time.unwrap_or(0.0)) as f32 >= INTRO_FLY + 0.55);
                 let job_running = self.job_running();
+                let home = self.page == Page::Home;
                 theme::custom_title_bar(
                     ctx,
                     ui,
@@ -3087,10 +3309,11 @@ impl eframe::App for TransferApp {
                     busy,
                     show_mark,
                     |ui| {
-                        // Right-to-left order!
-                        if theme::outline_button(ui, "Restore backup…", !job_running)
-                            .on_hover_text("Put a backed-up settings file back on its account")
-                            .clicked()
+                        // Right-to-left order! My settings has its own restore button.
+                        if !home
+                            && theme::outline_button(ui, "Restore backup…", !job_running)
+                                .on_hover_text("Put a backed-up settings file back on its account")
+                                .clicked()
                         {
                             actions.push(Action::OpenRestore);
                         }
@@ -3137,9 +3360,16 @@ impl eframe::App for TransferApp {
                     }),
             )
             .show(ctx, |ui| {
-                if self.page == Page::Presets {
-                    self.render_presets_page(ui, &mut actions);
-                    return;
+                match self.page {
+                    Page::Presets => {
+                        self.render_presets_page(ui, &mut actions);
+                        return;
+                    }
+                    Page::Home => {
+                        self.render_home_page(ui, &mut actions);
+                        return;
+                    }
+                    Page::Transfer => {}
                 }
                 let area = ui.available_rect_before_wrap();
                 let bridge_w = 56.0;

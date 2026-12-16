@@ -111,6 +111,9 @@ pub enum BackupReason {
     BeforeRestore,
     /// The account's file right before a preset was applied over it.
     BeforePreset,
+    /// A copy taken when the app sees the account's settings changed since the last backup,
+    /// so an accidental reset or a bad change can be undone.
+    Auto,
 }
 
 impl BackupReason {
@@ -120,6 +123,7 @@ impl BackupReason {
             BackupReason::SourceSnapshot => "copied from",
             BackupReason::BeforeRestore => "before restore",
             BackupReason::BeforePreset => "before preset",
+            BackupReason::Auto => "automatic copy",
         }
     }
 
@@ -129,6 +133,7 @@ impl BackupReason {
             BackupReason::SourceSnapshot => "source-snapshot",
             BackupReason::BeforeRestore => "before-restore",
             BackupReason::BeforePreset => "before-preset",
+            BackupReason::Auto => "auto",
         }
     }
 }
@@ -353,6 +358,44 @@ impl AppStorage {
         out
     }
 
+    /// The newest backup of `filename` for this account, whatever the reason.
+    pub fn newest_backup(&self, account_id: &str, filename: &str) -> Option<BackupEntry> {
+        self.list_backups().into_iter().find(|b| {
+            b.meta.account_id == account_id && b.meta.filename.eq_ignore_ascii_case(filename)
+        })
+    }
+
+    /// Saves an automatic copy of the account's current file unless the newest backup of it
+    /// already holds exactly these bytes. Returns the new backup, or `None` when nothing changed.
+    pub fn auto_backup(
+        &self,
+        account_id: &str,
+        display_name: &str,
+        filename: &str,
+        unique_filename: &str,
+        bytes: &[u8],
+    ) -> io::Result<Option<BackupEntry>> {
+        let sha = sha256_hex(bytes);
+        if self
+            .newest_backup(account_id, filename)
+            .is_some_and(|b| b.meta.sha256 == sha)
+        {
+            return Ok(None);
+        }
+        let path = self.write_backup(
+            BackupReason::Auto,
+            account_id,
+            display_name,
+            filename,
+            unique_filename,
+            bytes,
+        )?;
+        Ok(self
+            .list_backups()
+            .into_iter()
+            .find(|b| b.data_path == path))
+    }
+
     /// Reads a backup and checks it against the checksum recorded when it was taken.
     pub fn read_backup(&self, entry: &BackupEntry) -> io::Result<Vec<u8>> {
         let bytes = fs::read(&entry.data_path)?;
@@ -432,6 +475,29 @@ mod tests {
         assert_eq!(file_safe("../../evil"), "evil");
         assert_eq!(file_safe("■■■"), "account");
         assert_eq!(file_safe("ClientSettings.Sav"), "ClientSettings.Sav");
+    }
+
+    #[test]
+    fn auto_backup_only_when_settings_changed() {
+        let st = temp_storage("auto");
+        let save = |bytes: &[u8]| {
+            st.auto_backup("acc", "Me", "ClientSettings.Sav", "uniq", bytes)
+                .unwrap()
+        };
+        let first = save(b"settings A").expect("first copy is saved");
+        assert_eq!(first.meta.reason, BackupReason::Auto);
+        assert!(save(b"settings A").is_none(), "same bytes: no new copy");
+        assert!(save(b"settings B").is_some(), "changed: new copy");
+        // Going back to A is a change again (e.g. after an accidental reset was undone).
+        assert!(save(b"settings A").is_some());
+        assert_eq!(st.list_backups().len(), 3);
+        let newest = st.newest_backup("acc", "clientsettings.sav").unwrap();
+        assert_eq!(st.read_backup(&newest).unwrap(), b"settings A");
+        assert!(
+            st.newest_backup("someone else", "ClientSettings.Sav")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&st.base_dir);
     }
 
     #[test]

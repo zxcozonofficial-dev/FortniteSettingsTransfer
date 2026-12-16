@@ -22,8 +22,10 @@ use crate::theme::{self, BG_ELEVATED, BG_OBSIDIAN, BG_SURFACE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
-    Transfer,
+    /// The signed-in account's own settings: view, automatic copies, restore.
+    Home,
     Presets,
+    Transfer,
 }
 
 /// Why an account's settings file is being downloaded.
@@ -32,6 +34,8 @@ pub(super) enum Fetch {
     Create(String),
     Update(String),
     Compare,
+    /// The My settings page's view of the account (also taken as an automatic copy).
+    Home,
 }
 
 pub(super) struct Compare {
@@ -107,14 +111,19 @@ impl PresetState {
     }
 }
 
-fn short_date(iso: &str) -> String {
+pub(super) fn short_date(iso: &str) -> String {
     chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S")
         .map(|d| d.format("%-d %b %Y, %H:%M").to_string())
         .unwrap_or_else(|_| iso.replace('T', " "))
 }
 
 /// Pill-shaped option. Returns the click response.
-fn pill(ui: &mut egui::Ui, text: &str, selected: bool, badge: Option<usize>) -> egui::Response {
+pub(super) fn pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    selected: bool,
+    badge: Option<usize>,
+) -> egui::Response {
     let font = egui::FontId::proportional(12.5);
     let label = match badge {
         Some(n) if n > 0 => format!("{text}  {n}"),
@@ -202,7 +211,7 @@ impl TransferApp {
         if self.presets.busy.is_some() || self.job_running() {
             return;
         }
-        let Some(mut sess) = self.acc(slot).session.clone() else {
+        let Some(sess) = self.acc(slot).session.clone() else {
             return;
         };
         let filename = match (&purpose, self.presets.selected()) {
@@ -219,6 +228,19 @@ impl TransferApp {
         if self.preview_mode {
             return;
         }
+        self.spawn_fetch(slot, sess, filename, purpose, ctx);
+    }
+
+    /// Downloads `filename` for `sess` on a worker thread; the result comes back as
+    /// `Ev::PresetFetched` with the (possibly refreshed) session.
+    pub(super) fn spawn_fetch(
+        &self,
+        slot: Slot,
+        mut sess: fst::epic_api::AuthSession,
+        filename: String,
+        purpose: Fetch,
+        ctx: &egui::Context,
+    ) {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -315,6 +337,7 @@ impl TransferApp {
                     c.result = Some(sav::parse(&bytes).map(|d| settings_view::build(&d)));
                 }
             }
+            Fetch::Home => {}
         }
     }
 
@@ -357,9 +380,16 @@ impl TransferApp {
 
     /// Transfer / Presets switch for the title bar.
     pub(super) fn page_switch(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let items = [(Page::Transfer, "Transfer"), (Page::Presets, "Presets")];
-        let seg_w = 78.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(seg_w * 2.0 + 6.0, 30.0), Sense::hover());
+        let items = [
+            (Page::Home, "My settings"),
+            (Page::Presets, "Presets"),
+            (Page::Transfer, "Transfer"),
+        ];
+        let seg_w = 84.0;
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(seg_w * items.len() as f32 + 6.0, 30.0),
+            Sense::hover(),
+        );
         let p = ui.painter();
         p.rect(
             rect,
@@ -436,7 +466,7 @@ impl TransferApp {
         );
     }
 
-    fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    pub(super) fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         let full = ui.available_rect_before_wrap();
         egui::Frame::new()
             .fill(BG_SURFACE)
@@ -487,9 +517,9 @@ impl TransferApp {
 
             // Save area pinned to the bottom.
             let save_h = if signed.is_empty() {
-                74.0
+                86.0
             } else {
-                40.0 + 36.0 * signed.len() as f32
+                54.0 + 40.0 * signed.len() as f32
             };
             let list_h = (ui.available_height() - save_h).max(60.0);
             egui::ScrollArea::vertical()
@@ -506,7 +536,7 @@ impl TransferApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Save an account's current Fortnite settings below, give it a name, and put it back on any account later.",
+                                    "Save your current Fortnite settings below, give them a name, and put them back any time.",
                                 )
                                 .color(theme::TEXT_MUTED)
                                 .size(12.0),
@@ -531,12 +561,12 @@ impl TransferApp {
             ui.add_space(4.0);
             if signed.is_empty() {
                 ui.label(
-                    RichText::new("Sign in on the Transfer page first.")
+                    RichText::new("Sign in on My settings first.")
                         .color(theme::TEXT_DIM)
                         .size(12.0),
                 );
-                if theme::ghost_button(ui, "Go to Transfer →").clicked() {
-                    actions.push(Action::SetPage(Page::Transfer));
+                if theme::ghost_button(ui, "Go to My settings →").clicked() {
+                    actions.push(Action::SetPage(Page::Home));
                 }
             }
             for (slot, name) in signed {
@@ -643,7 +673,7 @@ impl TransferApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "One PC, one account, two players? Save each player's settings as a preset,\nthen switch with one click before you play.",
+                            "Save settings under a name and put them back with one click:\nyour own setup, a friend's who plays on your PC, a controller night.",
                         )
                         .color(theme::TEXT_SECONDARY)
                         .size(12.5),
@@ -838,7 +868,14 @@ impl TransferApp {
                 .id_salt(("preset_rows", self.presets.tab.title()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.render_groups(ui, view, diff.as_ref());
+                    Self::render_groups(
+                        ui,
+                        view,
+                        diff.as_ref(),
+                        self.presets.tab,
+                        &self.presets.search,
+                        self.presets.only_diffs,
+                    );
                 });
         });
     }
@@ -866,16 +903,18 @@ impl TransferApp {
         Some(d)
     }
 
-    fn render_groups(
-        &self,
+    pub(super) fn render_groups(
         ui: &mut egui::Ui,
         view: &SettingsView,
         diff: Option<&HashMap<String, String>>,
+        tab: Tab,
+        search: &str,
+        only_diffs: bool,
     ) {
-        let q = self.presets.search.trim().to_lowercase();
-        let only = self.presets.only_diffs && diff.is_some();
+        let q = search.trim().to_lowercase();
+        let only = only_diffs && diff.is_some();
         let mut shown = 0;
-        for g in view.tab(self.presets.tab) {
+        for g in view.tab(tab) {
             let rows: Vec<_> = g
                 .rows
                 .iter()
@@ -1048,7 +1087,7 @@ impl TransferApp {
         }
         match (self.presets.selected(), self.signed_in().is_empty()) {
             (None, true) => "Sign in on the Transfer page, then save your first preset.".into(),
-            (None, false) => "Save an account's current settings as your first preset.".into(),
+            (None, false) => "Save your current settings as your first preset.".into(),
             (Some(p), true) => format!("\"{}\" is ready. Sign in to apply it.", p.meta.name),
             (Some(p), false) if !self.game_running.is_empty() => format!(
                 "\"{}\" is ready. Fortnite is running on this PC; it will be closed before applying.",
