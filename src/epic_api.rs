@@ -696,12 +696,35 @@ impl EpicClient {
         }
         self.ensure_valid_session(session)?;
         let url = Self::cloud_url(base, &session.account_id, file);
-        let bearer = format!("bearer {}", session.access_token);
-        let body = match bytes {
-            Some(b) => Body::Bytes(b),
-            None => Body::None,
+        let send = |session: &AuthSession| {
+            let bearer = format!("bearer {}", session.access_token);
+            let body = match bytes {
+                Some(b) => Body::Bytes(b),
+                None => Body::None,
+            };
+            self.send_with_retry(method.clone(), &url, &bearer, body, None, 6, |_, _| {})
         };
-        self.send_with_retry(method, &url, &bearer, body, None, 6, |_, _| {})
+        match send(session) {
+            // Epic can revoke an access token before it expires (starting Fortnite on the same
+            // account does this). Renew it once with the refresh token and try again.
+            Err(e) if e.status_code == Some(401) && !session.refresh_token.is_empty() => {
+                match self.refresh_session(session) {
+                    Ok(fresh) => *session = fresh,
+                    Err(r) if r.is_auth_rejected() => {
+                        return Err(EpicApiError {
+                            message: "Epic ended this sign-in (this happens when Fortnite \
+                                      signs in on the same account). Sign in again."
+                                .into(),
+                            status_code: Some(401),
+                            error_code: r.error_code,
+                        });
+                    }
+                    Err(r) => return Err(r),
+                }
+                send(session)
+            }
+            other => other,
+        }
     }
 
     /// Like `cloud_request_at`, trying each Fortnite host in turn. A host is skipped only when it
